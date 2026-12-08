@@ -7755,9 +7755,9 @@
   "0x0801c3e0": {
    "class": "asm",
    "detail": {
-    "barrier": 3,
-    "insn": 4,
-    "insn_lines": 1542,
+    "barrier": 4,
+    "insn": 5,
+    "insn_lines": 1541,
     "pin": 4
    },
    "file": "src/race_scene_b2.c",

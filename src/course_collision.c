@@ -16,10 +16,10 @@ extern void *_08006AEC(void);
 extern void *_08005F98(void);
 extern int _08006E70(void *a,void *b,void *c,void *d,void *e);
 
-// MEASURED 2026-11-28: 354-byte function symbol, 175/175 aligned instructions;
-// the linked 356-byte slice is byte-exact with the resolved helper calls and pad.
-// Entire body is C with empty register/memory barriers: 175/175 instructions
-// align with the ROM, and the linked 356-byte span is byte-exact.
+// MEASURED 2026-12-07: 354-byte function symbol, 175/175 aligned instructions;
+// with the file-scope `.align 2, 0` below, the 356-byte span (including the
+// ROM's `00 00` tail) is byte-exact with both resolved _08005E14 calls.
+// Entire body is C with empty register/memory barriers.
 typedef struct { u8 pad[12]; s32 x, y; } CourseCollisionTestState;
 
 typedef struct { s32 x, y, dx, dy, unk; s16 minx, miny, maxx, maxy; } CourseCollisionTestEdge;
@@ -303,6 +303,11 @@ int Course_CollisionTest(void *state0, void *p0, void *q0, void *out0, void *e0)
 collision_failure:
     return 0;
 }
+// Body is 354 bytes; the ROM's 356-byte span ends in `00 00`. Under
+// -ffunction-sections gas closes a Thumb code section with the `46c0` nop;
+// this file-scope `.align 2, 0` (after the body's `.size`, still inside its
+// section) pads with the explicit `0` fill instead.
+__asm__(".align 2, 0");
 
 int Course_CollisionMore(void *state0, void *par0, void *pos0, void *out0) {
     void *state = state0;
