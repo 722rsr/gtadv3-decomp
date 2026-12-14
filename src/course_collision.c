@@ -411,10 +411,22 @@ int _08006FD4(void *a,void *b,void *c,void *d) __attribute__((alias("Course_Coll
 
 // _08007110 — 135 L, pool 0x001FFFFF at 0x720C s32, high-reg, s32 diffs + s16 bounds + 0x400 bound via 05B5C
 //
-// MEASURED 2026-11-28: the C loop with grouped helper-call and register
-// frame splices is 256/256 bytes, exact apart from unresolved BL offsets.
-// The inline BL operands name 0x08006C10, 0x08005E14, and 0x08005B5C.
-// Next lead: replace the remaining register-preserving asm groups with C.
+// Collision sweep over the candidate's two 28-byte edge records: fetch the
+// reference state, then compare the candidate's rotated position (dx/dy from
+// state+12/+16) against each edge's s16 box (+12/+14/+16/+18) and the 0x400
+// range limit via _08005B5C, accumulating hits into out[0..1].
+//
+// MEASURED 2026-12-14: 256/256 bytes exact. The vec load, the _08005E14 call,
+// rawX/rawY, both _08005B5C calls and the out[0..1] updates are C with pins.
+// Remaining splices and their measured leads:
+//   * setup group 1 (state/dx/dy/basis/offset/i): plain C shifts the frame
+//     from 24 to 16 bytes, so the grouped form stays.
+//   * four ldrsh bound loads: C emits the same instructions but takes r3 for
+//     the offset scratch where the ROM uses the dead coordY/coordX registers;
+//     the explicit frame[5] pointer spill lets agbcc rematerialise `out`.
+//   * the +28 stride tail: `basis += 28; offset += 28;` before the `} while`
+//     is dropped by agbcc's cross-jump pass (candidate 252 B); the
+//     `for (;;) { ... break; }` form keeps it but costs 4 bytes.
 int Course_CollisionLoop(void *query, void *candidate, void *outArg)
 {
     register volatile u8 *candidateRec __asm__("r4") =
@@ -426,8 +438,10 @@ int Course_CollisionLoop(void *query, void *candidate, void *outArg)
     s32 dy;
     register s32 offset __asm__("sl");
     register s32 rawX __asm__("r1");
+    register s32 rawY __asm__("r0");
     register s32 coordX __asm__("r5");
     register s32 coordY __asm__("r4");
+    register volatile u8 *stateLow __asm__("r4");
     register s32 bound __asm__("r0");
     register s32 limit __asm__("r1");
     register volatile u8 *boundBase __asm__("r2");
@@ -462,13 +476,7 @@ int Course_CollisionLoop(void *query, void *candidate, void *outArg)
         : "r" (candidateRec)
         : "r0", "r1", "r2", "r5", "r12", "lr", "cc", "memory");
 
-    __asm__ volatile (
-        ".syntax unified\n"
-        "ldr %0, [sp, #20]\n"
-        ".syntax divided\n"
-        : "=r" (out)
-        : "m" (frame[5])
-        : "memory");
+    out = (volatile s32 *)(uintptr_t)frame[5];
 
     __asm__ volatile (
         ".syntax unified\n"
@@ -476,49 +484,37 @@ int Course_CollisionLoop(void *query, void *candidate, void *outArg)
         ".syntax divided\n"
         : : : "memory");
     {
-        __asm__ volatile (
-            ".syntax unified\n"
-            "mov r0, r9\n"
-            "adds r0, #44\n"
-            "add r0, sl\n"
-            "ldr r2, [r0, #0]\n"
-            "str r2, [sp, #0]\n"
-            "mov r0, r9\n"
-            "adds r0, #40\n"
-            "add r0, sl\n"
-            "ldr r1, [r0, #0]\n"
-            "negs r1, r1\n"
-            "str r1, [sp, #4]\n"
-            "adds r0, r2, #0\n"
-            "muls r0, %1\n"
-            "muls r1, %2\n"
-            "adds r0, r0, r1\n"
-            "str r0, [sp, #8]\n"
-            ".syntax divided\n"
-            :
-            : "r" (offset), "r" (dx), "r" (dy)
-            : "r0", "r1", "r2", "cc", "memory");
-        __asm__ volatile (
-            ".syntax unified\n"
-            "adds r0, %0, #0\n"
-            "mov r1, %2\n"
-            "mov r2, sp\n"
-            "str %0, %1\n"
-            "bl 0x08005E14\n"
-            "ldr %0, %1\n"
-            ".syntax divided\n"
-            : "+r" (out), "=m" (frame[5])
-            : "r" (basis)
-            : "r0", "r1", "r2", "r12", "lr", "cc", "memory");
+        {
+            u32 pa = (u32)(uintptr_t)state + 44;
+            register s32 v0 __asm__("r2");
+            register s32 v1 __asm__("r1");
 
-        __asm__ volatile (
-            ".syntax unified\n"
-            "ldr r1, [r3, #0]\n"
-            "asrs r5, r1, #8\n"
-            ".syntax divided\n"
-            : "=r" (rawX), "=r" (coordX)
-            :
-            : "cc", "memory");
+            pa += (u32)offset;
+            __asm__ volatile ("" : "+r" (pa));
+            v0 = *(volatile s32 *)(uintptr_t)pa;
+            frame[0] = v0;
+            {
+                u32 pb = (u32)(uintptr_t)state + 40;
+
+                pb += (u32)offset;
+                __asm__ volatile ("" : "+r" (pb));
+                v1 = -*(volatile s32 *)(uintptr_t)pb;
+            }
+            frame[1] = v1;
+            frame[2] = v0 * dx + v1 * dy;
+        }
+        {
+            register s32 *a0 __asm__("r0") = out;
+            register u32 a1 __asm__("r1") = (u32)(uintptr_t)basis;
+            register u32 a2 __asm__("r2") = (u32)(uintptr_t)frame;
+
+            frame[5] = (s32)(uintptr_t)out;
+            _08005E14(a0, a1, a2);
+        }
+        out = (volatile s32 *)(uintptr_t)frame[5];
+
+        rawX = out[0];
+        coordX = rawX >> 8;
         __asm__ volatile (
             ".syntax unified\n"
             "mov r2, r8\n"
@@ -540,14 +536,8 @@ int Course_CollisionLoop(void *query, void *candidate, void *outArg)
             : "r4", "cc", "memory");
         if (coordX > bound)
             goto next;
-        __asm__ volatile (
-            ".syntax unified\n"
-            "ldr r0, [r3, #4]\n"
-            "asrs r4, r0, #8\n"
-            ".syntax divided\n"
-            : "=r" (coordY)
-            :
-            : "r0", "cc", "memory");
+        rawY = out[1];
+        coordY = rawY >> 8;
         __asm__ volatile (
             ".syntax unified\n"
             "movs r5, #14\n"
@@ -571,65 +561,33 @@ int Course_CollisionLoop(void *query, void *candidate, void *outArg)
 
         {
             coordX = rawX - dx;
-            __asm__ volatile (
-                ".syntax unified\n"
-                "adds r0, r5, #0\n"
-                "bl 0x08005B5C\n"
-                "movs r1, #128\n"
-                "lsls r1, r1, #3\n"
-                "ldr r3, [sp, #20]\n"
-                ".syntax divided\n"
-                : "=r" (bound), "=r" (limit), "=r" (out)
-                : "r" (coordX)
-                : "r2", "r12", "lr", "cc", "memory");
+            bound = _08005B5C(coordX);
+            limit = 1024;
+            out = (volatile s32 *)(uintptr_t)frame[5];
             if (bound > limit)
                 goto next;
-            __asm__ volatile (
-                ".syntax unified\n"
-                "ldr r0, [r3, #4]\n"
-                "subs r4, r0, r7\n"
-                ".syntax divided\n"
-                : "=r" (coordY)
-                : "r" (out), "r" (dy)
-                : "r0", "cc", "memory");
-            __asm__ volatile (
-                ".syntax unified\n"
-                "adds r0, r4, #0\n"
-                "str r1, [sp, #16]\n"
-                "bl 0x08005B5C\n"
-                "ldr r1, [sp, #16]\n"
-                "ldr r3, [sp, #20]\n"
-                ".syntax divided\n"
-                : "=r" (bound), "+r" (limit), "=r" (out),
-                  "=m" (frame[4])
-                : "r" (coordY)
-                : "r2", "r12", "lr", "cc", "memory");
+            bound = out[1];
+            coordY = bound - dy;
+            {
+                register s32 a0 __asm__("r0") = coordY;
+
+                frame[4] = limit;
+                bound = _08005B5C(a0);
+            }
+            limit = frame[4];
+            out = (volatile s32 *)(uintptr_t)frame[5];
             if (bound > limit)
                 goto next;
             if (coordX * coordX + coordY * coordY <= 0x001FFFFF) {
-                __asm__ volatile (
-                    ".syntax unified\n"
-                    "ldr r0, [r3, #0]\n"
-                    "mov r2, r9\n"
-                    "ldr r1, [r2, #12]\n"
-                    "adds r0, r0, r1\n"
-                    "str r0, [r3, #0]\n"
-                    ".syntax divided\n"
-                    :
-                    : "r" (out), "r" (state)
-                    : "r0", "r1", "r2", "cc", "memory");
+                bound = out[0];
+                boundBase = state;
+                bound += *(volatile s32 *)(boundBase + 12);
+                out[0] = bound;
             }
-            __asm__ volatile (
-                ".syntax unified\n"
-                "ldr r0, [r3, #4]\n"
-                "mov r4, r9\n"
-                "ldr r1, [r4, #16]\n"
-                "adds r0, r0, r1\n"
-                "str r0, [r3, #4]\n"
-                ".syntax divided\n"
-                :
-                : "r" (out), "r" (state)
-                : "r0", "r1", "r4", "cc", "memory");
+            bound = out[1];
+            stateLow = state;
+            bound += *(volatile s32 *)(stateLow + 16);
+            out[1] = bound;
         }
 
 next:
